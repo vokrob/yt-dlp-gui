@@ -9,6 +9,8 @@ import threading
 import logging
 import time
 import json
+import shutil
+import tempfile
 from pathlib import Path
 from typing import Dict, List, Optional, Callable
 from dataclasses import dataclass, field, asdict
@@ -242,9 +244,11 @@ class DownloadManager:
         success = False
 
         for browser in cookie_browsers:
+            temp_dir = tempfile.mkdtemp(prefix='yt-dlp-gui-')
             try:
                 extra_args, format_spec, output_path = self._prepare_ydl_options(
-                    download_item, browser=browser, use_cookies=browser is not None)
+                    download_item, browser=browser, use_cookies=browser is not None,
+                    temp_dir=temp_dir)
 
                 def progress_callback(p):
                     self._on_subprocess_progress(p, download_item.id)
@@ -293,6 +297,8 @@ class DownloadManager:
                         continue
 
                 break
+            finally:
+                shutil.rmtree(temp_dir, ignore_errors=True)
 
         if not success:
             self.logger.error(f"Download failed: {last_error}")
@@ -340,7 +346,8 @@ class DownloadManager:
         except Exception as e:
             self.logger.error(f"Subprocess progress error: {e}")
 
-    def _prepare_ydl_options(self, download_item: DownloadItem, browser: str = None, use_cookies: bool = True):
+    def _prepare_ydl_options(self, download_item: DownloadItem, browser: str = None,
+                             use_cookies: bool = True, temp_dir: str = None):
         """Prepare yt-dlp CLI arguments. Returns (extra_args, format_spec, output_template)."""
         output_path = Path(download_item.output_path)
         output_template = str(output_path / '%(title)s.%(ext)s')
@@ -356,11 +363,14 @@ class DownloadManager:
             '--add-header', 'User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
         ]
 
-        if not download_item.format_info.get('audio_only'):
-            sort_args = ['res', 'fps', 'vcodec:h264', 'acodec:m4a', 'ext:mp4', 'size']
-            extra_args.append('--format-sort')
-            extra_args.append(','.join(sort_args))
+        if temp_dir:
+            extra_args.extend(['--paths', f'temp:{temp_dir}'])
 
+        sort_args = ['lang', 'res', 'fps', 'vcodec:h264', 'acodec:m4a', 'ext:mp4', 'size']
+        extra_args.append('--format-sort')
+        extra_args.append(','.join(sort_args))
+
+        if not download_item.format_info.get('audio_only'):
             extra_args.append('--remux-video')
             extra_args.append('mp4')
         else:
