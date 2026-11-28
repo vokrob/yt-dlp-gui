@@ -7,6 +7,7 @@ import sys
 import json
 import logging
 import platform
+import re
 import subprocess
 from typing import Optional, Callable, Dict
 from packaging.version import Version, InvalidVersion
@@ -17,6 +18,8 @@ from ytdlp_gui import __version__
 
 GITHUB_REPO = "vokrob/yt-dlp-gui"
 GITHUB_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+RELEASES_ATOM = f"https://github.com/{GITHUB_REPO}/releases.atom"
+RELEASES_LATEST = f"https://github.com/{GITHUB_REPO}/releases/latest"
 
 
 class UpdateChecker:
@@ -74,13 +77,78 @@ class UpdateChecker:
         except Exception as e:
             self.logger.warning(f"Failed to save update cache: {e}")
 
+    def _latest_tag_from_atom(self) -> Optional[str]:
+        resp = requests.get(RELEASES_ATOM, timeout=10)
+        resp.raise_for_status()
+        match = re.search(r"<entry>.*?<title>([^<]+)</title>", resp.text, re.S)
+        return match.group(1).strip() if match else None
+
+    def _latest_tag_from_redirect(self) -> Optional[str]:
+        resp = requests.get(RELEASES_LATEST, timeout=10, allow_redirects=False)
+        if resp.status_code not in (301, 302, 303, 307, 308):
+            return None
+        location = resp.headers.get("Location", "")
+        match = re.search(r"/releases/tag/([^/?#]+)", location)
+        return match.group(1) if match else None
+
+    def _check_fallback(self) -> Optional[Dict]:
+        """Read the latest release tag without the rate-limited GitHub API."""
+        for source in (self._latest_tag_from_atom, self._latest_tag_from_redirect):
+            try:
+                tag = source()
+                if not tag:
+                    continue
+                latest_version = self._parse_version(tag.lstrip("v"))
+                if not latest_version:
+                    continue
+                result = {
+                    "available": False,
+                    "current_version": __version__,
+                    "latest_version": tag.lstrip("v"),
+                    "release_notes": "",
+                    "release_url": f"https://github.com/{GITHUB_REPO}/releases/tag/{tag}",
+                }
+                if self._current_version and latest_version > self._current_version:
+                    result["available"] = True
+                    result["download_url"] = (
+                        f"https://github.com/{GITHUB_REPO}/releases/download/{tag}/yt-dlp-gui.exe"
+                    )
+                self.logger.info(f"Update check: fallback found {tag}")
+                return result
+            except Exception as e:
+                self.logger.warning(f"Update fallback failed: {e}")
+        return None
+
+    def _failed_result(self, cached: Optional[Dict], reason) -> Dict:
+        fallback = self._check_fallback()
+        if fallback is not None:
+            self._save_cache(fallback)
+            return fallback
+
+        if cached is not None:
+            result = dict(cached)
+            result["check_failed"] = True
+            self.logger.warning(
+                f"Update check failed, using cached result: {reason}"
+            )
+            return result
+
+        self.logger.warning(f"Failed to check for updates: {reason}")
+        return {
+            "available": False,
+            "current_version": __version__,
+            "latest_version": __version__,
+            "check_failed": True,
+        }
+
     def check(self) -> Optional[Dict]:
         """Check GitHub for the latest release.
 
         The cached result is revalidated with ETag on every call, so a release
         published after the previous check is detected without waiting for a
-        cache TTL. If the network or API rate limit blocks the request, the
-        cached result is returned instead.
+        cache TTL. If the API is blocked by a rate limit or a network error,
+        the releases feed is used as a fallback. If that fails too, the cached
+        result is returned with check_failed set.
         """
         cached = self._load_cache()
 
@@ -101,7 +169,7 @@ class UpdateChecker:
                     self._save_cache(cached)
                     return cached
                 self.logger.warning("Update check returned 304 without cached data")
-                return None
+                return self._failed_result(None, "304 without cached data")
 
             resp.raise_for_status()
             data = resp.json()
@@ -111,7 +179,7 @@ class UpdateChecker:
 
             if not latest_version:
                 self.logger.warning(f"Could not parse latest version tag: {tag}")
-                return None
+                return self._failed_result(cached, f"invalid tag {tag}")
 
             result = {
                 "available": False,
@@ -139,16 +207,9 @@ class UpdateChecker:
             return result
 
         except requests.RequestException as e:
-            if cached is not None:
-                self.logger.warning(
-                    f"Update check failed, using cached result: {e}"
-                )
-                return cached
-            self.logger.warning(f"Failed to check for updates: {e}")
-            return None
+            return self._failed_result(cached, e)
         except (KeyError, json.JSONDecodeError) as e:
-            self.logger.warning(f"Failed to parse update response: {e}")
-            return None
+            return self._failed_result(cached, e)
 
     def _find_asset(self, release_data: dict) -> Optional[str]:
         """Find the download URL for the current platform"""

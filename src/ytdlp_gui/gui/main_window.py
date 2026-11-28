@@ -50,6 +50,7 @@ class YTDLPGUIApp:
 
         self.update_checker = UpdateChecker(settings_manager=self.settings_manager)
         self._update_info = None
+        self._update_status_after_id = None
 
         # UI state
         self.current_url = ""
@@ -99,8 +100,25 @@ class YTDLPGUIApp:
                         0,
                         lambda: self._show_update_button()
                     )
+                elif info and info.get("check_failed"):
+                    self.logger.warning("Update check failed")
+                    self.root.after(
+                        0,
+                        lambda: self._show_update_status(
+                            "Could not check for updates, try again later"
+                        )
+                    )
+                else:
+                    self.root.after(0, self._hide_update_status)
+                    self.root.after(0, self._hide_update_button)
             except Exception as e:
                 self.logger.warning(f"Update check failed: {e}")
+                self.root.after(
+                    0,
+                    lambda: self._show_update_status(
+                        "Could not check for updates, try again later"
+                    )
+                )
 
         threading.Thread(target=_check, daemon=True).start()
         self.root.after(21600000, self._check_updates)
@@ -164,7 +182,27 @@ class YTDLPGUIApp:
             fg_color="#F1F1F1",
             state="normal"
         )
-        self.update_btn.grid(row=0, column=0, sticky="e", padx=(0, 15), pady=(8, 0))
+        self.update_btn.pack(side="right")
+        self._hide_update_status()
+
+    def _show_update_status(self, text: str):
+        """Show a short update check status message."""
+        self.update_status_label.configure(text=text)
+        self.update_status_label.pack(side="left", padx=(0, 8))
+        if self._update_status_after_id:
+            self.root.after_cancel(self._update_status_after_id)
+        self._update_status_after_id = self.root.after(8000, self._hide_update_status)
+
+    def _hide_update_status(self):
+        """Hide the update check status message."""
+        if self._update_status_after_id:
+            self.root.after_cancel(self._update_status_after_id)
+            self._update_status_after_id = None
+        self.update_status_label.pack_forget()
+
+    def _hide_update_button(self):
+        """Hide the update button."""
+        self.update_btn.pack_forget()
 
     def _exit_for_update(self):
         """Exit the app so updater script can replace the exe"""
@@ -185,8 +223,18 @@ class YTDLPGUIApp:
 
     def create_all_components(self):
         """Create UI components"""
+        self.header_frame = ctk.CTkFrame(self.root, fg_color="transparent", width=1, height=1)
+        self.header_frame.grid(row=0, column=0, sticky="e", padx=(0, 15), pady=(8, 0))
+
+        self.update_status_label = ctk.CTkLabel(
+            self.header_frame,
+            text="",
+            text_color="#A0A0A0",
+            font=ctk.CTkFont(size=12)
+        )
+
         self.update_btn = ctk.CTkButton(
-            self.root,
+            self.header_frame,
             text="",
             width=90,
             height=28,
